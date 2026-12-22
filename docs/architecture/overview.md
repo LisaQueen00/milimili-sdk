@@ -148,4 +148,6 @@ TypeScript 编译器直接负责 JavaScript 和声明文件输出。当前没有
 
 ## Verification and Unimplemented Areas
 
-架构要求包括单元、协议一致性、SQLite 集成、进程重启、资源恢复和隔离开发实例互操作验证。当前这些能力尚未实现。本文件不表示 SDK 已经具备可靠消费、资源恢复、凭据适配器或 Protocol 3/4 互操作能力。
+SDK.2 已实现客户端身份密钥、签名 HTTP、登录、Session 恢复、Protocol 4 能力发现以及基础联系人和会话 HTTP 接口。macOS Keychain 适配器已实现接口和错误边界，但尚未通过实际 Keychain 写入、读取、删除和进程重启生命周期验证。Memory Store 只支持当前进程。使用同一 CredentialStore 创建新 Client 的恢复测试不等于跨进程持久化恢复。
+
+Protocol 3 真实服务端互操作、Keychain 生命周期、无人值守凭据存储、SQLite 集成、进程重启恢复、资源恢复和剩余协议边界测试仍属于后续阶段验收事项。本文件不表示 SDK 已经具备 Socket.IO、消息 Envelope、可靠消费或 Protocol 3/4 完整互操作能力。

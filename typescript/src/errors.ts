@@ -3,7 +3,11 @@ export type ErrorCode =
   | "CREDENTIALS_UNAVAILABLE"
   | "CREDENTIALS_NOT_FOUND"
   | "CREDENTIALS_INVALID"
-  | "INTERNAL";
+  | "INTERNAL"
+  | "AUTHENTICATION_FAILED"
+  | "PERMISSION_DENIED"
+  | "RATE_LIMITED"
+  | "HTTP_ERROR";
 
 export class MilimiliError extends Error {
   readonly code: ErrorCode;
