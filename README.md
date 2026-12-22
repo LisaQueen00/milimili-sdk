@@ -12,7 +12,7 @@ milimili-sdk 是一个多语言 SDK Monorepo，面向需要接入 milimili 协�
 
 SDK 不承担 OpenClaw 特有业务，也不实现界面渲染、未读数或产品草稿逻辑。
 
-当前状态是 SDK.1 工程基础。认证、SQLite Store、Socket.IO 通信、消息协议和资源传输尚未实现。
+当前状态是 SDK.2。客户端身份密钥、Memory CredentialStore、macOS Keychain 适配器、登录与 Session 恢复、签名 HTTP、Protocol 4 能力发现、联系人和基础会话操作已经实现。SQLite Store、Socket.IO 通信、消息 Envelope、可靠投递和资源传输尚未实现。
 
 ## Repository Structure
 
@@ -29,7 +29,9 @@ pnpm test
 pnpm build
 ```
 
-当前包只导出配置校验、错误模型、日志工具和 Memory CredentialStore。
+当前包导出配置校验、错误模型、日志工具、设备密钥、CredentialStore、认证客户端、签名 HTTP、服务端能力和基础联系人/会话接口。
+
+macOS Keychain 适配器已实现安全边界，但尚未通过实际 Keychain 生命周期验证。Memory CredentialStore 只支持当前进程，不提供跨进程恢复。使用同一 CredentialStore 创建新 Client 可以恢复已保存的 Session，不能据此推断跨进程持久化能力。
 
 ## Documentation
 
