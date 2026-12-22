@@ -1,0 +1,17 @@
+{
+  "name": "@milimili/sdk-monorepo",
+  "private": true,
+  "version": "0.1.0",
+  "license": "Apache-2.0",
+  "packageManager": "pnpm@12.25.1",
+  "engines": {
+    "node": ">=24.24.0"
+  },
+  "scripts": {
+    "build": "pnpm --dir typescript build",
+    "check": "pnpm --dir typescript check",
+    "lint": "pnpm --dir typescript lint",
+    "format": "pnpm --dir typescript format",
+    "test": "pnpm --dir typescript test"
+  }
+}

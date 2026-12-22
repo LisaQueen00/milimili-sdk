@@ -1,0 +1,41 @@
+{
+  "name": "@milimili/sdk",
+  "version": "0.1.0",
+  "description": "A protocol-focused TypeScript client SDK for milimili.",
+  "license": "Apache-2.0",
+  "author": "LisaQueen",
+  "type": "module",
+  "engines": {
+    "node": ">=24.24.0"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "check": "tsc -p tsconfig.json --noEmit",
+    "lint": "eslint src tests",
+    "format": "prettier --check src tests *.json",
+    "format:write": "prettier --write src tests *.json",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "pino": "^9.14.0",
+    "zod": "^4.1.12"
+  },
+  "devDependencies": {
+    "@types/node": "^24.10.1",
+    "@typescript-eslint/eslint-plugin": "^8.48.0",
+    "@typescript-eslint/parser": "^8.48.0",
+    "eslint": "^9.39.1",
+    "prettier": "^3.7.4",
+    "typescript": "^6.0.3",
+    "vitest": "^4.0.15"
+  }
+}
