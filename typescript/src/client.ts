@@ -54,6 +54,7 @@ export class MilimiliClient {
     return this.cachedCapabilities;
   }
   async close(): Promise<void> {
+    this.messages.close();
     await this.realtime.close();
     this.store.close();
     await this.credentials.close();

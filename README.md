@@ -55,6 +55,8 @@ const result = await alice.messages.sendText(conversationId, "hello");
 
 接收端应在 `conversation:event` 事件中完成 Envelope 解密和本地事务保存后，再发送 `message:ack`。SDK.3 不承诺应用层 Exactly-once 执行。
 
+SDK.4 在 SQLite Store 中保存待发状态和应用消费状态。`pending`、`sending` 和 `uncertain` 记录会保留原始 UUIDv7、路由和 Envelope，重试不会重新加密。应用通过 `messages.unconsumed()` 获取未完成记录，并使用 `messages.consume(id, handler)` 显式确认。协议 ACK、本地事务提交和应用消费完成是独立状态，重复消费仍需业务处理器自行保证幂等。
+
 ## Documentation
 
 - [Architecture Overview](docs/architecture/overview.md)
