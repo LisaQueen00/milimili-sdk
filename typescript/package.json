@@ -15,9 +15,13 @@
     }
   },
   "files": [
-    "dist"
+    "dist",
+    "API.md",
+    "examples",
+    "THIRD-PARTY-NOTICES.md"
   ],
   "scripts": {
+    "check:examples": "tsc --ignoreConfig --noEmit --checkJs --strict --module nodenext --target es2024 --types node examples/client.mjs examples/interaction.mjs",
     "build": "tsc -p tsconfig.json",
     "check": "tsc -p tsconfig.json --noEmit",
     "lint": "eslint src tests",
@@ -38,5 +42,8 @@
     "prettier": "^3.7.4",
     "typescript": "^6.0.3",
     "vitest": "^4.0.15"
+  },
+  "optionalDependencies": {
+    "@napi-rs/keyring": "2.1.3"
   }
 }

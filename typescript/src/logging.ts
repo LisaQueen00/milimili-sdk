@@ -1,14 +1,16 @@
 import pino, { type Logger } from "pino";
 
-const SENSITIVE_KEYS = new Set(["password", "token", "proof", "privateKey", "chatKey", "secret"]);
+const sensitive =
+  /(password|token|proof|key|secret|authorization|cookie|credential|content|body|values|cause|stack|ciphertext|envelope|message|path|session)/i;
 
 export function redactSensitive(value: unknown): unknown {
+  if (value instanceof Error) return { name: "Error" };
   if (Array.isArray(value)) return value.map(redactSensitive);
   if (value && typeof value === "object") {
     return Object.fromEntries(
       Object.entries(value).map(([key, item]) => [
         key,
-        SENSITIVE_KEYS.has(key) ? "[REDACTED]" : redactSensitive(item),
+        sensitive.test(key) ? "[REDACTED]" : redactSensitive(item),
       ]),
     );
   }
@@ -16,5 +18,18 @@ export function redactSensitive(value: unknown): unknown {
 }
 
 export function createLogger(options: { level?: string } = {}): Logger {
-  return pino({ level: options.level ?? "info", serializers: { err: pino.stdSerializers.err } });
+  return pino({
+    level: options.level ?? "info",
+    formatters: {
+      log: (fields) => ({
+        ...Object.fromEntries(
+          Object.entries(fields).map(([key, value]) => [
+            key,
+            sensitive.test(key) ? "[REDACTED]" : redactSensitive(value),
+          ]),
+        ),
+      }),
+    },
+    serializers: { err: redactSensitive },
+  });
 }
