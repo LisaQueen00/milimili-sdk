@@ -1,4 +1,10 @@
-import { encodeEnvelope, decodeEnvelope, type Content, type Envelope } from "./protocol.js";
+import {
+  encodeEnvelope,
+  decodeEnvelope,
+  validateResourceBinding,
+  type Content,
+  type Envelope,
+} from "./protocol.js";
 import type { ServerCapabilities } from "./capabilities.js";
 import type { RealtimeConnection } from "./realtime.js";
 import type { MessageStore, LocalMessage, OutgoingMessage } from "./storage.js";
@@ -57,6 +63,42 @@ export class MessagingClient {
     this.store.saveOutgoingState({ message: local, status: "pending", attempts: 0 });
     return this.dispatch({ message: local, status: "pending", attempts: 0 });
   }
+  async sendAttachments(
+    conversationId: string,
+    content: Content & { attachments: Array<{ id: string }> },
+  ): Promise<SendResult> {
+    const caps = await this.capabilities();
+    if (
+      caps.socketProtocol !== 4 ||
+      !caps.resourceLimits ||
+      content.attachments.length > Number(caps.resourceLimits.max_resources_per_message)
+    )
+      throw new Error("Attachments require Protocol 4");
+    const resourceIds = content.attachments.map((item) => item.id);
+    validateResourceBinding(content, resourceIds);
+    const clientMessageId = newMessageId();
+    const route = {
+      conversationId,
+      clientMessageId,
+      senderId: this.userId(),
+      operation: "message.create",
+      revision: 0,
+      closed: false,
+      resourceIds,
+    };
+    const envelope = encodeEnvelope(content, caps.key, caps.keyId, route, 4);
+    const local: LocalMessage = {
+      id: clientMessageId,
+      clientMessageId,
+      conversationId,
+      senderId: this.userId(),
+      content,
+      envelope,
+      status: "outgoing",
+    };
+    this.store.saveOutgoingState({ message: local, status: "pending", attempts: 0 });
+    return this.dispatch({ message: local, status: "pending", attempts: 0 });
+  }
   private async dispatch(record: OutgoingMessage): Promise<SendResult> {
     this.store.updateOutgoingState(record.message.clientMessageId, {
       status: "sending",
@@ -67,6 +109,13 @@ export class MessagingClient {
         client_message_id: record.message.clientMessageId,
         conversation_id: record.message.conversationId,
         envelope: record.message.envelope,
+        ...(record.message.content && "attachments" in record.message.content
+          ? {
+              resource_ids: (
+                record.message.content as Content & { attachments: Array<{ id: string }> }
+              ).attachments.map((item) => item.id),
+            }
+          : {}),
       });
       if (result.ok)
         this.store.updateOutgoingState(record.message.clientMessageId, {
@@ -146,7 +195,7 @@ export class MessagingClient {
       closed: Boolean(event.closed),
       targetMessageId: (event.target_message_id as string | null) ?? null,
       sourceActionId: (event.source_action_id as string | null) ?? null,
-      ...(event.resource_ids ? { resourceIds: event.resource_ids as string[] } : {}),
+      ...("resource_ids" in event ? { resourceIds: event.resource_ids as string[] } : {}),
     };
     const content = decodeEnvelope(event.envelope, key, route);
     const envelope = event.envelope as Envelope;

@@ -12,11 +12,11 @@ milimili-sdk 是一个多语言 SDK Monorepo，面向需要接入 milimili 协�
 
 SDK 不承担 OpenClaw 特有业务，也不实现界面渲染、未读数或产品草稿逻辑。
 
-当前状态是 SDK.3。客户端身份密钥、登录与 Session 恢复、签名 HTTP、Protocol 4 能力发现、联系人和会话操作、Content/Envelope 2/3/4、AES-256-GCM、Socket.IO 连接、Memory/SQLite Store 以及基础文本消息收发已经实现。完整重试调度、应用层消费、资源传输、A2UI 和 Protocol 3 真实互操作尚未实现。
+TypeScript SDK 已支持认证、实时消息、持久化消费以及 Protocol 4 附件传输与恢复。Protocol 3 真实互操作仍待验证。
 
 ## Repository Structure
 
-`typescript/` 是首个独立 TypeScript 包。共享协议 fixtures 放在仓库级 `fixtures/`。架构与工程规范位于 `docs/`。
+`typescript/` 是首个独立 TypeScript 包。资源协议向量位于 `typescript/tests/resources.test.ts`。架构与工程规范位于 `docs/`。
 
 ## Development Commands
 
@@ -32,11 +32,13 @@ pnpm build
 Node.js 24 verification should use a container-only project copy so Linux dependencies and `dist/` never replace the macOS working tree:
 
 ```bash
-docker run --rm -v "$PWD":/source -w /source node:24 bash -lc \
-  'rm -rf /tmp/sdk24 && cp -R /source /tmp/sdk24 && \
-   rm -rf /tmp/sdk24/node_modules /tmp/sdk24/typescript/node_modules /tmp/sdk24/typescript/dist && \
-   cd /tmp/sdk24 && corepack enable && pnpm install --frozen-lockfile && \
-   pnpm check && pnpm lint && pnpm format && pnpm test && pnpm build'
+tar --exclude=node_modules --exclude=dist -cf - package.json pnpm-lock.yaml pnpm-workspace.yaml typescript |
+  docker run --rm -i -w /sdk node:24.24.0 bash -ec '
+    tar xf -
+    corepack enable
+    pnpm install --frozen-lockfile
+    pnpm check && pnpm lint && pnpm format && pnpm test && pnpm build
+  '
 ```
 
 当前包导出配置校验、错误模型、日志工具、设备密钥、CredentialStore、认证客户端、签名 HTTP、服务端能力、联系人/会话接口、消息协议、实时连接和基础消息 API。
@@ -71,3 +73,22 @@ Apache-2.0. See [LICENSE](LICENSE).
 Copyright 2026 LisaQueen.
 
 Third-party attribution summary: [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
+
+## Resource Transfers
+
+Protocol 4 attachments are exposed through `ResourceTransferClient` and `MessagingClient.sendAttachments`.
+
+```ts
+const chunkSize = (await client.capabilities()).resourceLimits?.chunk_size;
+if (!chunkSize) throw new Error("Resource transfers unavailable");
+const descriptor = await client.resources.upload(filePath, "photo.jpg", "image/jpeg", chunkSize);
+await client.messages.sendAttachments(conversationId, {
+  version: 1, operation: "message.create", type: "text", content: "photo", attachments: [descriptor],
+});
+```
+
+Uploads retain encrypted staging blocks until the server reports completion. Recovery queries the server's confirmed byte offset and replays the original ciphertext. Downloads authenticate each block, verify the complete SHA-256 digest, persist the plaintext, and only then send the independent resource ACK. A failed ACK leaves the completed file and task state available for retry.
+
+跨进程恢复需显式传入 `new SQLiteStore(path)`，复用设备私钥、installationId、服务端和账号，登录后执行 `await client.resources.recoverPending()`。省略 Store 会使用进程内存。每个身份独占数据库和凭据命名空间。数据库、WAL 和备份含明文文件密钥，应使用受保护目录。下载目标文件系统需支持硬链接，已有文件仅在摘要一致时复用。
+
+构建后，在已启用 Protocol 4 资源的本机开发 Backend 上设置环境变量 `MILIMILI_ALICE_PASSWORD` 和 `MILIMILI_BOB_PASSWORD`，执行 `node scripts/sdk5-resources.mjs` 或 `node scripts/sdk5-fault-injection.mjs`。故障测试在独立临时目录保存设备身份与 SQLite 数据，通过 IPC 在目标 HTTP 请求前终止子进程。

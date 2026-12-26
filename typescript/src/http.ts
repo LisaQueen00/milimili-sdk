@@ -100,6 +100,11 @@ export class SignedHttpTransport {
       );
     const bytes =
       body === undefined ? new Uint8Array() : new TextEncoder().encode(JSON.stringify(body));
+    const timeout = AbortSignal.timeout(this.options.timeoutMs ?? 15000);
+    options = {
+      ...options,
+      signal: options.signal ? AbortSignal.any([options.signal, timeout]) : timeout,
+    };
     const challenge = await this.challenge(options.signal);
     const proof = this.proof(
       challenge,
@@ -153,6 +158,58 @@ export class SignedHttpTransport {
       clearTimeout(timer);
       options.signal?.removeEventListener("abort", abort);
     }
+  }
+  async requestBytes(
+    method: string,
+    path: string,
+    body: Uint8Array | undefined = undefined,
+    options: { retry?: boolean; signal?: AbortSignal; range?: string } = {},
+  ): Promise<HttpResponse<Buffer>> {
+    const base = new URL(this.options.serverUrl);
+    const target = new URL(path, base);
+    if (target.origin !== base.origin)
+      throw new MilimiliError(
+        "CONFIGURATION_INVALID",
+        "Request target is outside the configured server origin",
+      );
+    const bytes = body ?? new Uint8Array();
+    const timeout = AbortSignal.timeout(this.options.timeoutMs ?? 15000);
+    options = {
+      ...options,
+      signal: options.signal ? AbortSignal.any([options.signal, timeout]) : timeout,
+    };
+    const challenge = await this.challenge(options.signal);
+    const proof = this.proof(
+      challenge,
+      method,
+      target.pathname + target.search,
+      options.range ?? "",
+      bytes,
+    );
+    const headers = new Headers({ "X-Client-Proof": proof });
+    if (this.token) headers.set("Authorization", `Bearer ${this.token}`);
+    if (options.range) headers.set("Range", options.range);
+    if (body) headers.set("Content-Type", "application/octet-stream");
+    const response = await this.fetchImpl(target, {
+      method,
+      headers,
+      ...(body ? { body: Buffer.from(body) } : {}),
+      redirect: "manual",
+      ...(options.signal ? { signal: options.signal } : {}),
+    });
+    if (!response.ok) {
+      await response.body?.cancel();
+      throw this.httpError(response.status, undefined);
+    }
+    if (options.range && response.status !== 206) {
+      await response.body?.cancel();
+      throw Error("Expected partial content");
+    }
+    return {
+      status: response.status,
+      headers: response.headers,
+      data: Buffer.from(await response.arrayBuffer()),
+    };
   }
   private async challenge(signal?: AbortSignal): Promise<string> {
     if (!this.token)
