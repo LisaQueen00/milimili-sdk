@@ -25,24 +25,49 @@ Use the following categories where applicable:
 - Prefer assertions against observable outcomes over internal implementation details.
 - Control time, randomness, and external dependencies when necessary for reproducibility.
 - Use mocks and test doubles selectively. Do not substitute them for integration tests when real behavior must be verified.
-- Avoid arbitrary delays as a mechanism for synchronizing asynchronous tests.
+
+### Test Harness Correctness
+
+Integration and fault injection tests must establish that they exercised the intended behavior.
+
+- Correlate asynchronous events with the operation under test using appropriate identifiers.
+- Use deterministic synchronization where practical. Avoid relying on arbitrary delays or unrelated event ordering.
+- Verify that each injected failure occurred at the intended execution boundary.
+- Fail explicitly when required observations are missing.
+- Distinguish test harness failures from product defects.
+- Avoid exposing production APIs solely for test instrumentation.
 
 ## 4. Stateful and Networked Components
 
 Where applicable, verify:
 
-- Connection loss and recovery.
 - Repeated operations and duplicate input.
 - Concurrent operations and state transitions.
 - Timeouts and cancellation.
-- Persistence and process restart recovery.
+- Persistence.
 - Partial failures and resource cleanup.
 - Error propagation across module boundaries.
+
+### Failure Recovery
+
+Test durability and recovery guarantees under relevant failure conditions. Depending on the guarantees, cover the following scenarios.
+
+- Process termination and restart.
+- Network interruption and reconnection.
+- Lost acknowledgements and uncertain outcomes.
+- Duplicate delivery and idempotent retries.
+- Missing, incomplete, or corrupted persisted state.
+
+Verify externally observable outcomes and relevant persisted state. Exercise the production recovery path without bypassing it.
+
+Simulated failures may supplement integration tests. Claims of recovery across process termination require tests that actually terminate and restart a process.
 
 ## 5. Protocol Verification
 
 - Derive protocol expectations from the supported specification and reference behavior.
-- Use independent fixtures and officially established test vectors where available.
+- Validate protocol conformance against independent sources wherever practical. Use independently derived fixtures and official published test vectors where available.
+- Cross-language implementations and interoperability with existing clients and servers can provide additional evidence.
+- Never derive expected values solely from the implementation under test. Round-trip tests using the same implementation check internal consistency but cannot independently establish conformance.
 - Test malformed and incompatible protocol inputs.
 - Verify interoperability against an actual compatible server.
 - Do not treat agreement between two implementations as sufficient evidence of protocol correctness.
