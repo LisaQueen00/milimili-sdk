@@ -11,6 +11,24 @@ const contentSchema = z
     content: z.string().min(1).max(4096),
   })
   .passthrough();
+const resourceIdSchema = z
+  .string()
+  .uuid()
+  .regex(/^[0-9a-f-]+$/);
+export const attachmentSchema = z.object({
+  id: resourceIdSchema,
+  format_version: z.literal(1),
+  name: z
+    .string()
+    .min(1)
+    .max(255)
+    .regex(/^[^\\/\0]+$/),
+  mime: z.string().min(1),
+  size: z.number().int().positive(),
+  chunk_size: z.number().int().positive(),
+  sha256: z.string().regex(/^[0-9a-f]{64}$/),
+  key: z.string().regex(/^[0-9a-f]{64}$/),
+});
 const envelopeSchema = z.object({
   protocol_version: z.union([z.literal(2), z.literal(3), z.literal(4)]),
   key_id: z.string().regex(/^[0-9a-f]{64}$/),
@@ -62,7 +80,46 @@ function aad(version: number, keyId: string, route: EnvelopeRoute): Buffer {
 export function encodeContent(input: unknown): Content {
   const parsed = contentSchema.safeParse(input);
   if (!parsed.success) throw new MilimiliError("INTERNAL", "Invalid message content");
+  const value = parsed.data as Content & { attachments?: unknown };
+  if (value.attachments !== undefined) {
+    const attachments = z.array(attachmentSchema).safeParse(value.attachments);
+    if (!attachments.success) throw new MilimiliError("INTERNAL", "Invalid attachment descriptor");
+    value.attachments = attachments.data;
+  }
   return parsed.data;
+}
+
+export function validateResourceBinding(content: Content, resourceIds: string[]): void {
+  const attachments =
+    (content as Content & { attachments?: Array<{ id: string }> }).attachments ?? [];
+  if (
+    attachments.length !== resourceIds.length ||
+    attachments.some((item, index) => item.id !== resourceIds[index])
+  )
+    throw new MilimiliError("INTERNAL", "Attachment descriptors do not match resource IDs");
+}
+function checkBinding(version: number, route: EnvelopeRoute, content: Content) {
+  const ids = route.resourceIds;
+  if (version !== 4) {
+    if (ids !== undefined || content.attachments !== undefined)
+      throw Error("Resources require Envelope 4");
+    return;
+  }
+  if (
+    !Array.isArray(ids) ||
+    ids.length < 1 ||
+    ids.length > 16 ||
+    ids.some((id, i) => i > 0 && id <= (ids[i - 1] ?? "")) ||
+    content.operation !== "message.create" ||
+    (route.operation ?? content.operation) !== content.operation ||
+    content.type === "rich_text" ||
+    route.targetMessageId ||
+    route.sourceActionId ||
+    route.closed ||
+    route.revision
+  )
+    throw Error("Invalid Envelope 4 binding");
+  validateResourceBinding(content, ids);
 }
 export function encodeEnvelope(
   contentInput: unknown,
@@ -75,17 +132,10 @@ export function encodeEnvelope(
   const raw = Buffer.from(JSON.stringify(content));
   if (raw.length > 30720)
     throw new MilimiliError("INTERNAL", "Message content exceeds 30720 bytes");
-  if (
-    version === 4 &&
-    (!route.resourceIds ||
-      route.resourceIds.length < 1 ||
-      route.resourceIds.length > 16 ||
-      [...route.resourceIds].sort().join() !== route.resourceIds.join())
-  )
-    throw new MilimiliError("INTERNAL", "Envelope 4 resource IDs must be sorted");
+  checkBinding(version, route, content);
   const nonce = randomBytes(12);
   let payload = raw;
-  if (version === 3) {
+  if (version >= 3) {
     const compressed = gzipSync(raw);
     if (compressed.length + 3 < raw.length && raw.length - compressed.length >= 64)
       payload = Buffer.concat([Buffer.from([1, raw.length >> 8, raw.length & 255]), compressed]);
@@ -117,14 +167,24 @@ export function decodeEnvelope(
     decipher.setAuthTag(data.subarray(-16));
     let payload = Buffer.concat([decipher.update(data.subarray(0, -16)), decipher.final()]);
     if (envelope.protocol_version >= 3) {
-      if (payload.length < 3) throw new Error("truncated compression header");
-      const mode = payload[0];
-      const length = payload.readUInt16BE(1);
-      const body = payload.subarray(3);
-      payload = mode === 1 ? gunzipSync(body) : mode === 0 ? body : Buffer.alloc(0);
-      if (payload.length !== length) throw new Error("content length mismatch");
+      {
+        if (payload.length < 3) throw new Error("truncated compression header");
+        const mode = payload[0];
+        const length = payload.readUInt16BE(1);
+        const body = payload.subarray(3);
+        payload =
+          mode === 1
+            ? gunzipSync(body, { maxOutputLength: 30720 })
+            : mode === 0
+              ? body
+              : Buffer.alloc(0);
+        if (payload.length !== length) throw new Error("content length mismatch");
+      }
     }
-    return encodeContent(JSON.parse(payload.toString("utf8")));
+    if (payload.length > 30720) throw Error("Oversized content");
+    const content = encodeContent(JSON.parse(payload.toString("utf8")));
+    checkBinding(envelope.protocol_version, route, content);
+    return content;
   } catch (cause) {
     throw new MilimiliError("INTERNAL", "Unable to authenticate or decode message envelope", {
       cause,

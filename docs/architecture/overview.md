@@ -41,7 +41,7 @@ flowchart LR
 
 认证、连接和资源状态彼此独立，Client 不使用单一枚举覆盖所有组合。
 
-认证状态包括 `unauthenticated`、`authenticating`、`authenticated`、`sessionExpired`、`revoked` 和 `closed`。连接状态包括 `disconnected`、`connecting`、`connected`、`reconnecting`、`incompatible` 和 `closed`。资源任务状态包括 `draft`、`uploading`、`ready`、`publishing`、`published`、`downloading`、`saved`、`failed`、`expired` 和 `cancelled`。
+认证状态包括 `unauthenticated`、`authenticating`、`authenticated`、`sessionExpired`、`revoked` 和 `closed`。连接状态包括 `disconnected`、`connecting`、`connected`、`reconnecting`、`incompatible` 和 `closed`。资源状态包括 `creating`、`uploading`、`downloading`、`awaiting_ack`、`complete`、`expired` 和 `cancelled`。
 
 ```mermaid
 stateDiagram-v2
@@ -60,13 +60,13 @@ stateDiagram-v2
     sessionExpired --> unauthenticated
 ```
 
-重新连接必须重新获取 challenge 并生成 proof。注销撤销本地认证上下文和连接，但不得删除消息历史。关闭 Client 必须取消后台任务、关闭 Socket、释放文件句柄并关闭 Store。
+重新连接必须重新获取 challenge 并生成 proof。注销撤销本地认证上下文和连接，但不得删除消息历史。关闭 Client 时停止消息调度，拒绝新传输并等待运行中的传输结束，再关闭 Socket 和存储。
 
 ## Authentication and Credentials
 
 认证模块负责登录、Session 恢复、challenge proof、`/auth/me`、`/auth/chat-key` 和撤销处理。私钥、Token、installation ID 和服务端来源按 Client 实例隔离。
 
-`CredentialStore` 是可替换接口，至少提供读取、写入、删除和关闭操作。默认的 macOS 实现使用 Keychain。无人值守 Node.js 服务可以提供显式配置的安全持久化实现，例如受权限保护的文件或外部 secret manager。Memory CredentialStore 只支持当前进程生命周期。
+`CredentialStore` 是可替换接口，至少提供读取、写入、删除和关闭操作。默认使用 MemoryCredentialStore，macOS 可显式选择 Keychain。无人值守 Node.js 服务可以提供显式配置的安全持久化实现，例如受权限保护的文件或外部 secret manager。Memory CredentialStore 只支持当前进程生命周期。
 
 SDK 不得静默从 Keychain 或其他持久化实现回退到明文文件。凭据缺失、权限错误、解密失败和存储不可用都应返回明确错误，并阻止需要凭据的操作。凭据删除后，Client 进入 `unauthenticated` 或 `revoked`，本地历史仍然保留。
 
@@ -95,7 +95,7 @@ Memory Store 可以在当前进程内记录消费结果，但不能提供跨进�
 
 ## Persistence and Recovery
 
-当前 SDK.3 SQLite Store 初始化版本为 1，使用 `schema_version` 表作为迁移边界。当前基础表是 `messages`，后续表扩展必须通过显式版本迁移和事务完成。SQLite Store 的目标数据还包括账户和会话、会话成员、待发消息、已处理消息、投递与回执、应用消费记录、A2UI revision、资源引用和传输任务。
+SQLiteStore 在版本 2 上通过事务初始化 resource_tasks 和任务元数据，更新 schema_version 至 3。消息和内置任务共用连接。未指定 Store 时使用 MemoryStore。
 
 接收消息、去重结果、资源引用、未读变化和消费状态必须在明确的 SQLite 事务边界内提交。发送记录必须先持久化，再发送 Socket 事件。网络失败、`pending` 或 ACK 丢失时保留原 Envelope 和幂等 ID。
 
@@ -103,11 +103,13 @@ Memory Store 适用于测试、短期脚本和不需要恢复的进程。它不�
 
 ## Resource Lifecycle
 
-资源采用加密暂存、按需解密和显式保存明文文件的方向。文件密钥只在任务需要时驻留内存，资源描述和密钥通过受保护的消息 Envelope 传递。任务记录保存恢复所需的密文暂存引用和远端进度，不把明文文件密钥写入日志或普通历史字段。
+任务按服务端、账号、installationId 和设备公钥匹配。每个身份独占数据库和凭据命名空间。消息、待发记录及任务描述含明文文件密钥，CredentialStore 不保护这些记录。数据库、WAL、备份和文件目录均需受访问控制。
 
-上传顺序是：生成资源描述和密文暂存、完成并校验全部上传、固定资源引用、固定消息 Envelope、将消息写入 outgoing、发送消息。资源未达到 `ready` 前不得固定可发布的消息 Envelope。
+上传按公布规格创建资源，以服务端 UUID 构造 41 字节 AAD。暂存同步后提交可恢复描述。恢复先查询 confirmed，再逐块认证和补传原密文。创建接口没有客户端幂等键，保存 UUID 前中断无法找回资源。暂存未完成的 creating 任务也不能续传。未发布资源由 Backend 按 RESOURCE_IDLE_HOURS 或完成后的 RESOURCE_READY_HOURS 设置过期时间，再由生命周期任务回收。
 
-下载先保存消息和资源任务，再按块校验和恢复。消息 ACK 与资源 ACK 独立。临时密文、失败任务、过期资源和无引用对象由周期性清理任务回收。清理必须检查消息引用和传输任务，不能删除仍可恢复的对象。
+下载逐块认证已确认的暂存数据，缺失或损坏时从该块重新请求 Range。明文写入同目录权限 0600 的临时文件，校验 SHA-256 并同步后通过硬链接发布。崩溃可能留下临时明文。保存后提交 awaiting_ack，重试前复核目标文件。消息 ACK 独立于资源 ACK。先提交 complete 再删除暂存。
+
+应用显式调用 recoverPending，默认累计三次恢复失败后跳过该任务，可用 resume 单独重试。cancel 用于非运行任务。cleanupExpired 清理终态残留及已到本地记录期限的上传暂存，保留任务行。下载无自动过期。单实例按任务 ID 防重入，不协调多个进程同时写同一任务。
 
 ## Public Module Boundaries
 
@@ -150,4 +152,4 @@ TypeScript 编译器直接负责 JavaScript 和声明文件输出。当前没有
 
 SDK.4 已在 SDK.3 基础上增加待发状态、结果不确定记录、原始 Envelope 重试、SQLite 应用消费记录和基础恢复接口。客户端身份密钥、签名 HTTP、登录、Session 恢复、Protocol 4 能力发现、基础联系人和会话 HTTP 接口、Content/Envelope 2/3/4、AES-256-GCM、Socket.IO 连接以及 Memory/SQLite Store 均已实现。macOS Keychain 适配器已实现接口和错误边界，但尚未通过实际 Keychain 写入、读取、删除和进程重启生命周期验证。Memory Store 只支持当前进程。
 
-Protocol 3 真实服务端互操作、Keychain 生命周期、无人值守凭据存储、资源恢复和剩余协议边界测试仍属于后续阶段验收事项。本文件不表示 SDK 已经具备完整离线调度、应用 Exactly-once 执行、资源传输或 Protocol 3/4 完整互操作能力。
+Protocol 3 真实服务端互操作、Keychain 生命周期、无人值守凭据存储、剩余协议边界测试仍属于后续阶段验收事项。本文件不表示 SDK 已经具备完整离线调度、应用 Exactly-once 执行或 Protocol 3/4 完整互操作能力。

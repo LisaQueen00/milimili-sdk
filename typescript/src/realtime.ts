@@ -13,9 +13,14 @@ export class RealtimeConnection {
   }
   on(event: string, listener: (payload: unknown) => void): void {
     const set = this.listeners.get(event) ?? new Set<(payload: unknown) => void>();
-    set.add(listener); this.listeners.set(event, set); this.socket?.on(event, listener);
+    set.add(listener);
+    this.listeners.set(event, set);
+    this.socket?.on(event, listener);
   }
-  off(event: string, listener: (payload: unknown) => void): void { this.listeners.get(event)?.delete(listener); this.socket?.off(event, listener); }
+  off(event: string, listener: (payload: unknown) => void): void {
+    this.listeners.get(event)?.delete(listener);
+    this.socket?.off(event, listener);
+  }
   async connect(protocol: 3 | 4): Promise<void> {
     if (this.socket?.connected) return;
     this.state = "connecting";
@@ -26,7 +31,8 @@ export class RealtimeConnection {
       reconnection: true,
       autoConnect: false,
     });
-    for (const [event, listeners] of this.listeners) for (const listener of listeners) this.socket.on(event, listener);
+    for (const [event, listeners] of this.listeners)
+      for (const listener of listeners) this.socket.on(event, listener);
     this.socket.on("connect", () => {
       this.state = "connected";
     });

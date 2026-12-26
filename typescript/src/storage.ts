@@ -1,6 +1,7 @@
 import { DatabaseSync } from "node:sqlite";
 import { randomBytes } from "node:crypto";
 import type { Content, Envelope } from "./protocol.js";
+import type { ResourceTask } from "./resource-transfer.js";
 export interface LocalMessage {
   id: string;
   clientMessageId: string;
@@ -80,11 +81,14 @@ export class MemoryStore implements MessageStore {
 }
 export class SQLiteStore implements MessageStore {
   private readonly db: DatabaseSync;
+  readonly resourceTasks: SQLiteResourceTaskStore;
   constructor(path: string) {
     this.db = new DatabaseSync(path);
+
     this.db.exec(
       "PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS schema_version(version INTEGER NOT NULL); INSERT INTO schema_version SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM schema_version); CREATE TABLE IF NOT EXISTS messages(id TEXT PRIMARY KEY, client_message_id TEXT NOT NULL, conversation_id TEXT NOT NULL, sender_id TEXT NOT NULL, content TEXT NOT NULL, envelope TEXT NOT NULL, status TEXT NOT NULL, UNIQUE(conversation_id, client_message_id)); CREATE TABLE IF NOT EXISTS outgoing(client_message_id TEXT PRIMARY KEY, message TEXT NOT NULL, status TEXT NOT NULL, server_message_id TEXT, sequence INTEGER, attempts INTEGER NOT NULL, last_error TEXT); CREATE TABLE IF NOT EXISTS consumption(message_id TEXT PRIMARY KEY, consumed_at TEXT NOT NULL); UPDATE schema_version SET version=2 WHERE version < 2;",
     );
+    this.resourceTasks = new SQLiteResourceTaskStore(this.db);
   }
   saveOutgoing(message: LocalMessage): void {
     this.db.exec("BEGIN");
@@ -214,6 +218,77 @@ export class SQLiteStore implements MessageStore {
   }
   close(): void {
     this.db.close();
+  }
+}
+export class SQLiteResourceTaskStore {
+  private readonly db: DatabaseSync;
+  private readonly owned: boolean;
+  constructor(path: string | DatabaseSync) {
+    this.owned = typeof path === "string";
+    this.db = typeof path === "string" ? new DatabaseSync(path) : path;
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      this.db.exec(
+        "CREATE TABLE IF NOT EXISTS resource_tasks(id TEXT PRIMARY KEY, resource_id TEXT, direction TEXT NOT NULL, state TEXT NOT NULL, path TEXT NOT NULL, staging_path TEXT NOT NULL, descriptor TEXT, confirmed INTEGER NOT NULL DEFAULT 0)",
+      );
+      if (
+        !this.db
+          .prepare("PRAGMA table_info(resource_tasks)")
+          .all()
+          .some((r) => r.name === "metadata")
+      )
+        this.db.exec("ALTER TABLE resource_tasks ADD COLUMN metadata TEXT");
+      if (!this.owned) this.db.exec("UPDATE schema_version SET version=3 WHERE version=2");
+      this.db.exec("COMMIT");
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+  save(task: ResourceTask): void {
+    this.db
+      .prepare("INSERT OR REPLACE INTO resource_tasks VALUES(?,?,?,?,?,?,?,?,?)")
+      .run(
+        task.id,
+        task.resourceId ?? null,
+        task.direction,
+        task.state,
+        task.path,
+        task.stagingPath,
+        task.descriptor ? JSON.stringify(task.descriptor) : null,
+        task.confirmed,
+        JSON.stringify({ owner: task.owner, attempts: task.attempts, expires: task.expires }),
+      );
+  }
+  update(id: string, patch: Partial<ResourceTask>): void {
+    const t = this.get(id);
+    if (t) this.save({ ...t, ...patch });
+  }
+  get(id: string): ResourceTask | undefined {
+    const r = this.db.prepare("SELECT * FROM resource_tasks WHERE id=?").get(id) as
+      Record<string, unknown> | undefined;
+    return r ? this.map(r) : undefined;
+  }
+  list(): ResourceTask[] {
+    return (
+      this.db.prepare("SELECT * FROM resource_tasks").all() as Array<Record<string, unknown>>
+    ).map((r) => this.map(r));
+  }
+  close(): void {
+    if (this.owned) this.db.close();
+  }
+  private map(r: Record<string, unknown>): ResourceTask {
+    return {
+      ...JSON.parse(String(r.metadata ?? "{}")),
+      id: String(r.id),
+      ...(r.resource_id ? { resourceId: String(r.resource_id) } : {}),
+      direction: r.direction as "upload" | "download",
+      state: String(r.state),
+      path: String(r.path),
+      stagingPath: String(r.staging_path),
+      ...(r.descriptor ? { descriptor: JSON.parse(String(r.descriptor)) } : {}),
+      confirmed: Number(r.confirmed),
+    };
   }
 }
 export function newMessageId(): string {

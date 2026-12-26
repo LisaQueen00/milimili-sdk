@@ -105,7 +105,7 @@ describe("messaging core", () => {
     }
   });
 
-  it("migrates schema version 1 to version 2", () => {
+  it("migrates schema version 1 to version 3", () => {
     const directory = mkdtempSync(join(tmpdir(), "milimili-sdk3-migration-"));
     const path = join(directory, "messages.sqlite");
     try {
@@ -118,7 +118,7 @@ describe("messaging core", () => {
       const version = new DatabaseSync(path)
         .prepare("SELECT version FROM schema_version")
         .get() as { version: number };
-      expect(version.version).toBe(2);
+      expect(version.version).toBe(3);
       store.close();
     } finally {
       rmSync(directory, { recursive: true, force: true });
