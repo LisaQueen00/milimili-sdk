@@ -5,6 +5,8 @@ export type ConnectionState =
   "disconnected" | "connecting" | "connected" | "reconnecting" | "closed";
 export class RealtimeConnection {
   private socket: Socket | undefined;
+  private epoch = 0;
+  private cancelConnect: (() => void) | undefined;
   private state: ConnectionState = "disconnected";
   private readonly listeners = new Map<string, Set<(payload: unknown) => void>>();
   constructor(private readonly transport: SignedHttpTransport) {}
@@ -22,9 +24,13 @@ export class RealtimeConnection {
     this.socket?.off(event, listener);
   }
   async connect(protocol: 3 | 4): Promise<void> {
+    if (this.state === "closed") throw new MilimiliError("INTERNAL", "Closed client");
     if (this.socket?.connected) return;
+    this.disconnect();
     this.state = "connecting";
+    const epoch = this.epoch;
     const auth = await this.transport.socketAuth(protocol);
+    if (epoch !== this.epoch) throw new MilimiliError("CANCELLED", "Connection cancelled");
     this.socket = io(this.transport.serverUrl, {
       transports: ["websocket"],
       auth,
@@ -42,43 +48,67 @@ export class RealtimeConnection {
     this.socket.on("connect_error", () => {
       this.state = "disconnected";
     });
-    this.socket.on("reconnect_attempt", async () => {
-      if (!this.socket) return;
-      try {
-        this.socket.auth = await this.transport.socketAuth(protocol);
-      } catch {
-        this.socket.disconnect();
-        this.state = "disconnected";
-      }
+    const socket = this.socket;
+    socket.once("connect", () => {
+      socket.auth = (done: (data: object) => void) => {
+        void this.transport.socketAuth(protocol).then(
+          (data) => {
+            if (this.socket === socket) done(data);
+          },
+          () => {
+            if (this.socket !== socket) return;
+            socket.disconnect();
+            this.state = "disconnected";
+          },
+        );
+      };
     });
-    await new Promise<void>((resolve, reject) => {
-      this.socket?.once("connect", () => resolve());
-      this.socket?.once("connect_error", (error) =>
-        reject(
-          new MilimiliError("AUTHENTICATION_FAILED", "Socket connection failed", { cause: error }),
-        ),
-      );
-      this.socket?.connect();
-    });
+    try {
+      await new Promise<void>((resolve, reject) => {
+        this.cancelConnect = () => reject(new MilimiliError("CANCELLED", "Connection cancelled"));
+        this.socket?.once("connect", () => resolve());
+        this.socket?.once("connect_error", (error) =>
+          reject(
+            new MilimiliError("NETWORK_ERROR", "Socket connection failed", {
+              cause: error,
+              retryable: true,
+            }),
+          ),
+        );
+        this.socket?.connect();
+      });
+    } catch (error) {
+      if (this.socket === socket) this.disconnect();
+      throw error;
+    } finally {
+      if (this.socket === socket) this.cancelConnect = undefined;
+    }
   }
   emit<T>(event: string, payload: unknown): Promise<T> {
     if (!this.socket?.connected)
       throw new MilimiliError("INTERNAL", "Socket is not connected", { retryable: true });
-    return new Promise((resolve, reject) => {
-      const timer = setTimeout(
-        () => reject(new MilimiliError("INTERNAL", "Socket event timed out", { retryable: true })),
-        15000,
-      );
-      this.socket?.emit(event, payload, (response: T) => {
-        clearTimeout(timer);
-        resolve(response);
+    return this.socket
+      .timeout(15000)
+      .emitWithAck(event, payload)
+      .catch((cause: unknown) => {
+        throw new MilimiliError("INTERNAL", "Socket acknowledgement failed", {
+          cause,
+          retryable: true,
+        });
       });
-    });
   }
-  async close(): Promise<void> {
-    this.state = "closed";
+  disconnect(): void {
+    this.epoch++;
+    this.cancelConnect?.();
+    this.cancelConnect = undefined;
     this.socket?.removeAllListeners();
     this.socket?.disconnect();
     this.socket = undefined;
+    if (this.state !== "closed") this.state = "disconnected";
+  }
+  async close(): Promise<void> {
+    this.disconnect();
+    this.listeners.clear();
+    this.state = "closed";
   }
 }

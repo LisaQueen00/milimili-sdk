@@ -1,22 +1,4 @@
 import { MilimiliError } from "./errors.js";
-import { spawn } from "node:child_process";
-
-async function runSecurity(args: string[], input?: string): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const child = spawn("security", args, { stdio: ["pipe", "pipe", "ignore"] });
-    const chunks: Buffer[] = [];
-    child.stdout.on("data", (chunk: Buffer) => chunks.push(chunk));
-    child.once("error", reject);
-    child.once("close", (code) =>
-      code === 0
-        ? resolve(Buffer.concat(chunks).toString("utf8"))
-        : reject(Object.assign(new Error("security command failed"), { code })),
-    );
-    if (input !== undefined) child.stdin.end(input);
-    else child.stdin.end();
-  });
-}
-
 export interface CredentialStore {
   get(key: string): Promise<string | undefined>;
   set(key: string, value: string): Promise<void>;
@@ -61,79 +43,106 @@ export class MemoryCredentialStore implements CredentialStore {
   }
 }
 
+import type { AsyncEntry } from "@napi-rs/keyring";
+
+function invalid(): MilimiliError {
+  return new MilimiliError("CREDENTIALS_INVALID", "Invalid credential data");
+}
+
+function failure(error: unknown): MilimiliError {
+  const code = error instanceof Error && "code" in error ? error.code : undefined;
+  switch (code) {
+    case "NoStorageAccess":
+      return new MilimiliError("CREDENTIALS_ACCESS_DENIED", "Keychain access denied or locked");
+    case "BadEncoding":
+    case "BadDataFormat":
+    case "Invalid":
+    case "TooLong":
+      return invalid();
+    case "Cancelled":
+      return new MilimiliError(
+        "CANCELLED",
+        "Keychain operation cancelled, verify state before retry",
+      );
+    case "TIMEOUT":
+    case "ETIMEDOUT":
+      return new MilimiliError(
+        "TIMEOUT",
+        "Keychain operation timed out, verify state before retry",
+      );
+    default:
+      return new MilimiliError("CREDENTIALS_UNAVAILABLE", "Keychain operation failed");
+  }
+}
+
 export class MacOSKeychainCredentialStore implements CredentialStore {
   private closed = false;
+  private tail = Promise.resolve();
   constructor(
     private readonly service: string,
     private readonly account: string,
   ) {}
-  async get(key: string): Promise<string | undefined> {
-    this.ensureOpen();
-    try {
-      const stdout = await runSecurity([
-        "find-generic-password",
-        "-s",
-        this.service,
-        "-a",
-        `${this.account}:${key}`,
-        "-w",
-      ]);
-      return stdout.trimEnd();
-    } catch (error) {
-      if (this.isMissing(error)) return undefined;
-      throw new MilimiliError("CREDENTIALS_UNAVAILABLE", "Unable to read macOS Keychain", {
-        cause: error,
+  private run<T>(key: string, work: (entry: AsyncEntry) => Promise<T>): Promise<T> {
+    if (this.closed || process.platform !== "darwin")
+      return Promise.reject(
+        new MilimiliError("CREDENTIALS_UNAVAILABLE", "Requires an open macOS Keychain store"),
+      );
+    if ([key, this.service, this.account].some((s) => !s || s.includes("\0") || !s.isWellFormed()))
+      return Promise.reject(invalid());
+    const task = this.tail.then(async () => {
+      const { AsyncEntry } = await import("@napi-rs/keyring").catch(() => {
+        throw new MilimiliError(
+          "CREDENTIALS_UNAVAILABLE",
+          "Install @napi-rs/keyring and its macOS binary",
+        );
       });
-    }
+      try {
+        return await work(new AsyncEntry(this.service, this.account + ":" + key));
+      } catch (error) {
+        if (error instanceof MilimiliError) throw error;
+        throw failure(error);
+      }
+    });
+    this.tail = task.then(
+      () => undefined,
+      () => undefined,
+    );
+    return task;
+  }
+  get(key: string): Promise<string | undefined> {
+    return this.run(key, async (entry) => {
+      const bytes = await entry.getSecret();
+      if (bytes === null) return undefined;
+      if (!bytes?.length) throw invalid();
+      try {
+        return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(
+          Uint8Array.from(bytes),
+        );
+      } catch {
+        throw invalid();
+      } finally {
+        bytes.fill(0);
+      }
+    });
   }
   async set(key: string, value: string): Promise<void> {
-    this.ensureOpen();
-    if (!key || !value)
-      throw new MilimiliError(
-        "CREDENTIALS_INVALID",
-        "Credential keys and values must be non-empty",
-      );
-    try {
-      await runSecurity(
-        ["add-generic-password", "-U", "-s", this.service, "-a", `${this.account}:${key}`, "-w"],
-        `${value}\n`,
-      );
-    } catch (error) {
-      throw new MilimiliError("CREDENTIALS_UNAVAILABLE", "Unable to write macOS Keychain", {
-        cause: error,
-      });
-    }
+    if (!value || !value.isWellFormed()) throw invalid();
+    await this.run(key, async (entry) => {
+      const bytes = Buffer.from(value, "utf8");
+      try {
+        await entry.setSecret(bytes);
+      } finally {
+        bytes.fill(0);
+      }
+    });
   }
-  async delete(key: string): Promise<void> {
-    this.ensureOpen();
-    try {
-      await runSecurity([
-        "delete-generic-password",
-        "-s",
-        this.service,
-        "-a",
-        `${this.account}:${key}`,
-      ]);
-    } catch (error) {
-      if (!this.isMissing(error))
-        throw new MilimiliError("CREDENTIALS_UNAVAILABLE", "Unable to delete macOS Keychain item", {
-          cause: error,
-        });
-    }
+  delete(key: string): Promise<void> {
+    return this.run(key, async (entry) => {
+      await entry.deleteCredential();
+    });
   }
   async close(): Promise<void> {
     this.closed = true;
-  }
-  private ensureOpen(): void {
-    if (this.closed)
-      throw new MilimiliError("CREDENTIALS_UNAVAILABLE", "Credential store is closed");
-  }
-  private isMissing(error: unknown): boolean {
-    return (
-      typeof error === "object" &&
-      error !== null &&
-      "code" in error &&
-      (error.code === 44 || error.code === 128)
-    );
+    await this.tail;
   }
 }

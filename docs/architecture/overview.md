@@ -4,6 +4,8 @@
 
 ## Scope and Confirmed Decisions
 
+SDK.6 的统一配置使用 `server` 和 `credentials`，通过 `dataDir` 默认选择 SQLite，或显式指定 `store`。旧的 `serverUrl` 加 `installationId` 入口保留原有默认值。每个目录单独持有 SQLite 写锁，安装身份、服务端、账号和设备公钥保存在 installation.sqlite，资源密文暂存于 staging。message_metadata 在消息事务中记录服务端时间、序号和操作引用。客户端在 start 时尝试恢复发送和资源任务。下文 SDK.4 和 SDK.5 的默认值及验证记录适用于原有入口和对应版本。
+
 SDK 以 TypeScript 和 Node.js 实现，采用 ESM、pnpm 和多语言 Monorepo。TypeScript 实现在仓库根目录 `typescript/` 下，拥有独立的软件包配置、源码、测试和示例。共享协议测试数据在仓库级 `fixtures/` 中维护。
 
 SDK 独立实现 milimili Protocol 3 和 Protocol 4，并通过统一公共 API 暴露消息、会话、资源和结构化内容能力。SDK 支持多个 Client 实例，每个实例按服务端来源、账号和设备身份隔离状态。

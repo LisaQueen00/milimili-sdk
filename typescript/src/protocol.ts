@@ -1,5 +1,5 @@
 import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
-import { gzipSync, gunzipSync } from "node:zlib";
+import { gzipSync, gunzipSync, inflateRawSync } from "node:zlib";
 import { z } from "zod";
 import { MilimiliError } from "./errors.js";
 
@@ -99,6 +99,8 @@ export function validateResourceBinding(content: Content, resourceIds: string[])
     throw new MilimiliError("INTERNAL", "Attachment descriptors do not match resource IDs");
 }
 function checkBinding(version: number, route: EnvelopeRoute, content: Content) {
+  if ((route.operation ?? "message.create") !== content.operation)
+    throw Error("Message operation mismatch");
   const ids = route.resourceIds;
   if (version !== 4) {
     if (ids !== undefined || content.attachments !== undefined)
@@ -121,6 +123,38 @@ function checkBinding(version: number, route: EnvelopeRoute, content: Content) {
     throw Error("Invalid Envelope 4 binding");
   validateResourceBinding(content, ids);
 }
+function worthwhile(raw: number, framed: number): boolean {
+  const encoded = (n: number) => 4 * Math.ceil((n + 16) / 3);
+  return (
+    raw >= 512 && raw - framed >= 64 && framed * 10 <= raw * 9 && encoded(framed) < encoded(raw)
+  );
+}
+export function selectVersion(content: Content): 2 | 3 {
+  const raw = Buffer.from(JSON.stringify(content));
+  return raw.length >= 512 && worthwhile(raw.length, gzipSync(raw).length + 3) ? 3 : 2;
+}
+function singleMember(body: Buffer) {
+  const result = gunzipSync(body, { maxOutputLength: 30720 });
+  const flags = body.readUInt8(3);
+  let offset = 10;
+  if (flags & 4) offset += 2 + body.readUInt16LE(offset);
+  for (const flag of [8, 16])
+    if (flags & flag) {
+      const end = body.indexOf(0, offset);
+      if (end < 0) throw Error("Invalid gzip header");
+      offset = end + 1;
+    }
+  if (flags & 2) offset += 2;
+  const info = inflateRawSync(body.subarray(offset), { info: true, maxOutputLength: 30720 });
+  if (
+    !("engine" in info) ||
+    !(info.engine instanceof Object) ||
+    !("bytesWritten" in info.engine) ||
+    info.engine.bytesWritten !== body.length - offset - 8
+  )
+    throw Error("Expected a single gzip member");
+  return result;
+}
 export function encodeEnvelope(
   contentInput: unknown,
   keyBase64: string,
@@ -137,7 +171,7 @@ export function encodeEnvelope(
   let payload = raw;
   if (version >= 3) {
     const compressed = gzipSync(raw);
-    if (compressed.length + 3 < raw.length && raw.length - compressed.length >= 64)
+    if (version === 3 || worthwhile(raw.length, compressed.length + 3))
       payload = Buffer.concat([Buffer.from([1, raw.length >> 8, raw.length & 255]), compressed]);
     else payload = Buffer.concat([Buffer.from([0, raw.length >> 8, raw.length & 255]), raw]);
   }
@@ -170,14 +204,11 @@ export function decodeEnvelope(
       {
         if (payload.length < 3) throw new Error("truncated compression header");
         const mode = payload[0];
+        if (envelope.protocol_version === 3 && mode !== 1)
+          throw new Error("Envelope 3 requires gzip");
         const length = payload.readUInt16BE(1);
         const body = payload.subarray(3);
-        payload =
-          mode === 1
-            ? gunzipSync(body, { maxOutputLength: 30720 })
-            : mode === 0
-              ? body
-              : Buffer.alloc(0);
+        payload = mode === 1 ? singleMember(body) : mode === 0 ? body : Buffer.alloc(0);
         if (payload.length !== length) throw new Error("content length mismatch");
       }
     }

@@ -26,6 +26,7 @@ export class AuthClient {
     private readonly store: CredentialStore,
     private readonly installationId: string,
     private readonly key: DeviceKey,
+    private readonly bind?: (id: string) => void,
   ) {}
   async login(options: LoginOptions): Promise<AuthState> {
     const data = await this.transport.publicJson<User & { token: string }>("POST", "/auth/login", {
@@ -37,15 +38,24 @@ export class AuthClient {
       client_type: "native",
       ...(options.deviceName ? { device_name: options.deviceName } : {}),
     });
+    this.bind?.(data.id);
     await this.store.set("token", data.token);
     this.transport.setToken(data.token);
-    return { user: data, token: data.token };
+    const { token, ...user } = data;
+    return { user, token };
   }
   async restore(): Promise<User> {
     const token = await this.store.get("token");
     if (!token) throw new MilimiliError("CREDENTIALS_NOT_FOUND", "No saved session token");
     this.transport.setToken(token);
-    return (await this.transport.request<User>("GET", "/auth/me")).data;
+    try {
+      const user = await this.currentUser();
+      this.bind?.(user.id);
+      return user;
+    } catch (error) {
+      this.transport.setToken(undefined);
+      throw error;
+    }
   }
   async currentUser(): Promise<User> {
     return (await this.transport.request<User>("GET", "/auth/me")).data;

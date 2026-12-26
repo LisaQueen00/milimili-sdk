@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { renameSync, statSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { SQLiteStore } from "../typescript/dist/index.js";
 import { mkdtempSync, writeFileSync, readFileSync, rmSync } from "node:fs";
@@ -131,9 +132,65 @@ try {
     assert.ok(saved);
     const received = bob.messages
       .list(conversation.id)
-      .find((m) => m.id === event.id).content.attachments[0];
+      .find((m) => m.id === event.id).content[1];
     assert.ok(received.id === descriptor.id);
-    await bob.resources.download(received, output);
+    assert.ok(!("key" in received));
+    if (!scenario) {
+      const original = bob.transport.requestBytes;
+      const entered = Promise.withResolvers();
+      const destination = output + ".cancel";
+      writeFileSync(destination, "caller");
+      bob.transport.requestBytes = async function (
+        method,
+        path,
+        body,
+        options,
+      ) {
+        if (
+          method !== "GET" ||
+          path !== "/resources/" + received.id + "/content"
+        )
+          return original.call(this, method, path, body, options);
+        entered.resolve();
+        return new Promise((_, reject) => {
+          options.signal.addEventListener(
+            "abort",
+            () => reject(Error("cancel observed")),
+            { once: true },
+          );
+        });
+      };
+      try {
+        const transfer = bob.messages.download(
+          conversation.id,
+          event.id,
+          received.id,
+          destination,
+        );
+        const rejected = assert.rejects(transfer, /cancel observed/);
+        await Promise.race([entered.promise, rejected]);
+        const task = bob.resources
+          .pending()
+          .find((t) => t.direction === "download");
+        assert.ok(task);
+        const plain = destination + "." + task.id + ".milimili-staging.plain";
+        if (process.platform !== "win32") {
+          assert.equal(statSync(plain).mode & 0o777, 0o600);
+          assert.equal(statSync(bob.resourceTasks.get(task.id).stagingPath).mode & 0o777, 0o600);
+        }
+        renameSync(plain, plain + ".original");
+        writeFileSync(plain, "replacement");
+        await bob.resources.cancel(task);
+        await rejected;
+        assert.equal(readFileSync(destination, "utf8"), "caller");
+        assert.equal(readFileSync(plain, "utf8"), "replacement");
+        assert.equal(bob.resourceTasks.get(task.id).state, "cancelled");
+        console.log("active cancellation and file ownership OK");
+      } finally {
+        bob.transport.requestBytes = original;
+      }
+    }
+    await bob.messages.download(conversation.id, event.id, received.id, output);
   }
   assert.equal(digest(output), result.sourceSha256);
   console.log(

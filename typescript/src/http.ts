@@ -25,7 +25,25 @@ export class SignedHttpTransport {
     private readonly options: TransportOptions,
     private readonly key: DeviceKey,
   ) {
-    this.fetchImpl = options.fetchImpl ?? fetch;
+    const request = options.fetchImpl ?? fetch;
+    this.fetchImpl = async (input, init) => {
+      const timeout = AbortSignal.timeout(options.timeoutMs ?? 15000);
+      const signal = init?.signal ? AbortSignal.any([init.signal, timeout]) : timeout;
+      try {
+        return await request(input, { ...init, signal });
+      } catch (error) {
+        const code =
+          signal.reason?.name === "TimeoutError"
+            ? "TIMEOUT"
+            : signal.aborted
+              ? "CANCELLED"
+              : "NETWORK_ERROR";
+        throw new MilimiliError(code, "HTTP transport failed", {
+          retryable: code !== "CANCELLED",
+          cause: new Error(error instanceof TypeError ? "Transport error" : "Request interrupted"),
+        });
+      }
+    };
   }
   setToken(token: string | undefined): void {
     this.token = token;
@@ -249,10 +267,7 @@ export class SignedHttpTransport {
     return `${challenge}.${this.key.sign(new TextEncoder().encode(message))}`;
   }
   private httpError(status: number, data: unknown): MilimiliError {
-    const detail =
-      typeof data === "object" && data !== null && "detail" in data
-        ? String(data.detail)
-        : `HTTP ${status}`;
+    const detail = `HTTP ${status}`;
     const code =
       status === 401
         ? "AUTHENTICATION_FAILED"

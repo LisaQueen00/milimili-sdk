@@ -1,8 +1,18 @@
-import { DatabaseSync } from "node:sqlite";
+import type { DatabaseSync } from "node:sqlite";
+import { openDatabase } from "./database.js";
 import { randomBytes } from "node:crypto";
 import type { Content, Envelope } from "./protocol.js";
 import type { ResourceTask } from "./resource-transfer.js";
-export interface LocalMessage {
+export interface MessageMetadata {
+  sequence?: number;
+  sentAt?: string;
+  expiresAt?: string;
+  targetMessageId?: string;
+  sourceActionId?: string;
+  revision?: number;
+  closed?: boolean;
+}
+export interface LocalMessage extends MessageMetadata {
   id: string;
   clientMessageId: string;
   conversationId: string;
@@ -47,7 +57,20 @@ export class MemoryStore implements MessageStore {
     return true;
   }
   list(conversationId: string): LocalMessage[] {
-    return [...this.rows.values()].filter((m) => m.conversationId === conversationId);
+    return [...this.rows.values()]
+      .filter((m) => m.conversationId === conversationId)
+      .map((message) => {
+        const sent =
+          message.status === "outgoing" ? this.outgoing.get(message.clientMessageId) : undefined;
+        return sent?.serverMessageId
+          ? {
+              ...message,
+              id: sent.serverMessageId,
+              status: sent.status,
+              ...(sent.sequence !== undefined ? { sequence: sent.sequence } : {}),
+            }
+          : message;
+      });
   }
   saveOutgoingState(record: OutgoingMessage): void {
     this.outgoing.set(record.message.clientMessageId, record);
@@ -83,12 +106,15 @@ export class SQLiteStore implements MessageStore {
   private readonly db: DatabaseSync;
   readonly resourceTasks: SQLiteResourceTaskStore;
   constructor(path: string) {
-    this.db = new DatabaseSync(path);
+    this.db = openDatabase(path);
 
     this.db.exec(
       "PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS schema_version(version INTEGER NOT NULL); INSERT INTO schema_version SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM schema_version); CREATE TABLE IF NOT EXISTS messages(id TEXT PRIMARY KEY, client_message_id TEXT NOT NULL, conversation_id TEXT NOT NULL, sender_id TEXT NOT NULL, content TEXT NOT NULL, envelope TEXT NOT NULL, status TEXT NOT NULL, UNIQUE(conversation_id, client_message_id)); CREATE TABLE IF NOT EXISTS outgoing(client_message_id TEXT PRIMARY KEY, message TEXT NOT NULL, status TEXT NOT NULL, server_message_id TEXT, sequence INTEGER, attempts INTEGER NOT NULL, last_error TEXT); CREATE TABLE IF NOT EXISTS consumption(message_id TEXT PRIMARY KEY, consumed_at TEXT NOT NULL); UPDATE schema_version SET version=2 WHERE version < 2;",
     );
     this.resourceTasks = new SQLiteResourceTaskStore(this.db);
+    this.db.exec(
+      "CREATE TABLE IF NOT EXISTS message_metadata(message_id TEXT PRIMARY KEY, metadata TEXT NOT NULL)",
+    );
   }
   saveOutgoing(message: LocalMessage): void {
     this.db.exec("BEGIN");
@@ -124,6 +150,20 @@ export class SQLiteStore implements MessageStore {
           JSON.stringify(message.envelope),
           message.status,
         );
+      const { sequence, sentAt, expiresAt, targetMessageId, sourceActionId, revision, closed } =
+        message;
+      this.db.prepare("INSERT INTO message_metadata VALUES(?,?)").run(
+        message.id,
+        JSON.stringify({
+          sequence,
+          sentAt,
+          expiresAt,
+          targetMessageId,
+          sourceActionId,
+          revision,
+          closed,
+        }),
+      );
       this.db.exec("COMMIT");
       return true;
     } catch (error) {
@@ -135,16 +175,21 @@ export class SQLiteStore implements MessageStore {
   list(conversationId: string): LocalMessage[] {
     return (
       this.db
-        .prepare("SELECT * FROM messages WHERE conversation_id=? ORDER BY rowid")
+        .prepare(
+          "SELECT m.*,d.metadata,o.message AS original,o.server_message_id,o.sequence FROM messages m LEFT JOIN message_metadata d ON d.message_id=m.id LEFT JOIN outgoing o ON m.status='outgoing' AND o.client_message_id=m.client_message_id WHERE m.conversation_id=? ORDER BY m.rowid",
+        )
         .all(conversationId) as Array<Record<string, string>>
     ).map((row) => ({
-      id: row.id!,
+      ...(JSON.parse(row.metadata ?? "{}") as MessageMetadata),
+      ...(row.original ? (JSON.parse(row.original) as LocalMessage) : {}),
+      ...(row.sequence != null ? { sequence: Number(row.sequence) } : {}),
+      id: row.server_message_id ?? row.id!,
       clientMessageId: row.client_message_id!,
       conversationId: row.conversation_id!,
       senderId: row.sender_id!,
       content: JSON.parse(row.content!) as Content,
       envelope: JSON.parse(row.envelope!) as Envelope,
-      status: row.status!,
+      status: row.server_message_id ? "accepted" : row.status!,
     }));
   }
   saveOutgoingState(record: OutgoingMessage): void {
@@ -200,10 +245,11 @@ export class SQLiteStore implements MessageStore {
     return (
       this.db
         .prepare(
-          "SELECT m.* FROM messages m LEFT JOIN consumption c ON c.message_id=m.id WHERE m.status='received' AND c.message_id IS NULL",
+          "SELECT m.*, d.metadata FROM messages m LEFT JOIN message_metadata d ON d.message_id=m.id LEFT JOIN consumption c ON c.message_id=m.id WHERE m.status='received' AND c.message_id IS NULL ORDER BY m.rowid",
         )
         .all() as Array<Record<string, string>>
     ).map((row) => ({
+      ...(JSON.parse(row.metadata ?? "{}") as MessageMetadata),
       id: row.id!,
       clientMessageId: row.client_message_id!,
       conversationId: row.conversation_id!,
@@ -225,7 +271,7 @@ export class SQLiteResourceTaskStore {
   private readonly owned: boolean;
   constructor(path: string | DatabaseSync) {
     this.owned = typeof path === "string";
-    this.db = typeof path === "string" ? new DatabaseSync(path) : path;
+    this.db = typeof path === "string" ? openDatabase(path) : path;
     this.db.exec("BEGIN IMMEDIATE");
     try {
       this.db.exec(
@@ -246,19 +292,23 @@ export class SQLiteResourceTaskStore {
     }
   }
   save(task: ResourceTask): void {
-    this.db
-      .prepare("INSERT OR REPLACE INTO resource_tasks VALUES(?,?,?,?,?,?,?,?,?)")
-      .run(
-        task.id,
-        task.resourceId ?? null,
-        task.direction,
-        task.state,
-        task.path,
-        task.stagingPath,
-        task.descriptor ? JSON.stringify(task.descriptor) : null,
-        task.confirmed,
-        JSON.stringify({ owner: task.owner, attempts: task.attempts, expires: task.expires }),
-      );
+    this.db.prepare("INSERT OR REPLACE INTO resource_tasks VALUES(?,?,?,?,?,?,?,?,?)").run(
+      task.id,
+      task.resourceId ?? null,
+      task.direction,
+      task.state,
+      task.path,
+      task.stagingPath,
+      task.descriptor ? JSON.stringify(task.descriptor) : null,
+      task.confirmed,
+      JSON.stringify({
+        owner: task.owner,
+        attempts: task.attempts,
+        expires: task.expires,
+        plainStamp: task.plainStamp,
+        stageStamp: task.stageStamp,
+      }),
+    );
   }
   update(id: string, patch: Partial<ResourceTask>): void {
     const t = this.get(id);

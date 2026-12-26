@@ -15,7 +15,10 @@ export type ClientConfig = z.infer<typeof configSchema>;
 export function validateClientConfig(input: unknown): ClientConfig {
   const result = configSchema.safeParse(input);
   if (!result.success) {
-    throw new MilimiliError("CONFIGURATION_INVALID", result.error.message);
+    throw new MilimiliError(
+      "CONFIGURATION_INVALID",
+      "Invalid server or installation configuration",
+    );
   }
   return result.data;
 }

@@ -1,5 +1,10 @@
 import { createHash } from "node:crypto";
 import { resolve } from "node:path";
+import { MilimiliError } from "./errors.js";
+import type { BigIntStats } from "node:fs";
+function stamp(s: BigIntStats): string {
+  return [s.dev, s.ino, s.birthtimeNs].join(":");
+}
 import { loadCapabilities } from "./capabilities.js";
 import { attachmentSchema } from "./protocol.js";
 import { promises as fs } from "node:fs";
@@ -13,6 +18,8 @@ import {
 } from "./resources.js";
 
 export interface ResourceTask {
+  plainStamp?: string;
+  stageStamp?: string;
   id: string;
   owner?: string;
   expires?: number;
@@ -103,15 +110,49 @@ export class ResourceTransferClient {
     private readonly transport: SignedHttpTransport,
     private readonly tasks: ResourceTaskStore = new MemoryResourceTaskStore(),
     private readonly device = "",
+    private readonly staging?: string,
   ) {}
+  private stage(path: string, id: string): string {
+    return this.staging
+      ? resolve(this.staging, id + ".milimili-staging")
+      : path + "." + id + ".milimili-staging";
+  }
+  private readonly controllers = new Map<string, AbortController>();
+  private signal(id: string): AbortSignal {
+    const controller = this.controllers.get(id);
+    if (!controller || controller.signal.aborted)
+      throw new MilimiliError("CANCELLED", "Transfer cancelled");
+    return controller.signal;
+  }
+  pending(): Pick<ResourceTask, "id" | "direction" | "state" | "confirmed">[] {
+    return this.tasks
+      .list()
+      .filter((t) => !["complete", "cancelled", "expired"].includes(t.state))
+      .map(({ id, direction, state, confirmed }) => ({ id, direction, state, confirmed }));
+  }
+  private async removeOwned(task: ResourceTask, plain: boolean): Promise<void> {
+    const expected = plain ? task.plainStamp : task.stageStamp;
+    if (!expected) return;
+    const path = plain ? task.path + "." + task.id + ".milimili-staging.plain" : task.stagingPath;
+    if (!plain && path !== this.stage(task.path, task.id)) return;
+    try {
+      const stat = await fs.lstat(path, { bigint: true });
+      if (stat.isFile() && stamp(stat) === expected) await fs.unlink(path);
+    } catch (error) {
+      if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) throw error;
+    }
+  }
   private async run<T>(id: string, work: () => Promise<T>): Promise<T> {
     if (this.closed || this.running.has(id)) throw Error("Closed client or active resource task");
+    const controller = new AbortController();
+    this.controllers.set(id, controller);
     const operation = work();
     this.running.set(id, operation);
     try {
       return await operation;
     } finally {
       this.running.delete(id);
+      this.controllers.delete(id);
     }
   }
   async close(): Promise<void> {
@@ -163,8 +204,8 @@ export class ResourceTransferClient {
       });
       const descriptor = attachmentSchema.parse({ ...fields, id: data.id });
       checkProgress(data, descriptor);
-      const stagingPath = path + "." + id + ".milimili-staging";
-      const task = {
+      const stagingPath = this.stage(path, id);
+      const task: ResourceTask = {
         id,
         owner,
         path,
@@ -181,7 +222,10 @@ export class ResourceTransferClient {
       try {
         const stage = await fs.open(stagingPath, "wx", 0o600);
         try {
+          task.stageStamp = stamp(await stage.stat({ bigint: true }));
+          this.tasks.update(id, { stageStamp: task.stageStamp });
           for (let i = 0; i < count; i++) {
+            this.signal(id);
             const block = await readBlock(
               input,
               i * chunkSize,
@@ -220,7 +264,9 @@ export class ResourceTransferClient {
           Math.min(d.chunk_size + 28, progress.length - offset),
         );
         decryptResourceChunk(d.id, Buffer.from(d.key, "hex"), index, block, d.size, d.chunk_size);
-        const result = await this.transport.requestBytes("PUT", base + "/chunks/" + index, block);
+        const result = await this.transport.requestBytes("PUT", base + "/chunks/" + index, block, {
+          signal: this.signal(task.id),
+        });
         const next: Progress = JSON.parse(result.data.toString());
         checkProgress(next, d);
         offset += block.length;
@@ -256,7 +302,7 @@ export class ResourceTransferClient {
         direction: "download" as const,
         state: "downloading",
         confirmed: 0,
-        stagingPath: path + "." + id + ".milimili-staging",
+        stagingPath: this.stage(path, id),
       };
       this.tasks.save(task);
       await this.receive(task);
@@ -266,15 +312,29 @@ export class ResourceTransferClient {
     const d = task.descriptor;
     const key = Buffer.from(d.key, "hex");
     const total = d.size + 28 * resourceChunkCount(d.size, d.chunk_size);
-    const stage = await fs.open(task.stagingPath, "a+", 0o600);
-    const temp = task.stagingPath + ".plain";
+    const stage = await fs
+      .open(task.stagingPath, task.stageStamp ? "r+" : "wx+", 0o600)
+      .catch((error) => {
+        if (error.code !== "ENOENT") throw error;
+        delete task.stageStamp;
+        return fs.open(task.stagingPath, "wx+", 0o600);
+      });
+    const temp = task.path + "." + task.id + ".milimili-staging.plain";
     try {
-      await fs.rm(temp, { force: true });
+      const current = stamp(await stage.stat({ bigint: true }));
+      if (task.stageStamp && current !== task.stageStamp)
+        throw new MilimiliError("RESOURCE_ERROR", "Staging identity mismatch");
+      task.stageStamp = current;
+      this.tasks.update(task.id, { stageStamp: current });
+      await this.removeOwned(task, true);
       const output = await fs.open(temp, "wx", 0o600);
       try {
+        task.plainStamp = stamp(await output.stat({ bigint: true }));
+        this.tasks.update(task.id, { plainStamp: task.plainStamp });
         const hash = createHash("sha256");
         let offset = 0;
         for (let i = 0; offset < total; i++) {
+          this.signal(task.id);
           const length = Math.min(d.chunk_size + 28, total - offset);
           const decrypt = (block: Buffer) =>
             decryptResourceChunk(d.id, key, i, block, d.size, d.chunk_size);
@@ -294,7 +354,7 @@ export class ResourceTransferClient {
               "GET",
               "/resources/" + d.id + "/content",
               undefined,
-              { range: "bytes=" + offset + "-" + end },
+              { range: "bytes=" + offset + "-" + end, signal: this.signal(task.id) },
             );
             if (
               response.headers.get("content-range") !==
@@ -302,7 +362,9 @@ export class ResourceTransferClient {
             )
               throw Error("Invalid Content-Range");
             plain = decrypt(response.data);
-            await stage.writeFile(response.data);
+            const written = await stage.write(response.data, 0, response.data.length, offset);
+            if (written.bytesWritten !== response.data.length)
+              throw new MilimiliError("RESOURCE_ERROR", "Incomplete staging write");
             await stage.sync();
             this.tasks.update(task.id, { confirmed: offset + length });
           }
@@ -323,7 +385,7 @@ export class ResourceTransferClient {
       }
     } finally {
       await stage.close();
-      await fs.rm(temp, { force: true });
+      await this.removeOwned(task, true);
     }
     this.tasks.update(task.id, { state: "awaiting_ack" });
     await this.ack(task);
@@ -336,8 +398,8 @@ export class ResourceTransferClient {
   }
   private async clean(task: ResourceTask) {
     if (!task.stagingPath) return;
-    await fs.rm(task.stagingPath, { force: true });
-    if (task.direction === "download") await fs.rm(task.stagingPath + ".plain", { force: true });
+    await this.removeOwned(task, false);
+    if (task.direction === "download") await this.removeOwned(task, true);
     this.tasks.update(task.id, { stagingPath: "" });
   }
   async cleanupExpired(now = Date.now()): Promise<number> {
@@ -361,7 +423,12 @@ export class ResourceTransferClient {
       return count;
     });
   }
-  async cancel({ id }: ResourceTask): Promise<void> {
+  async cancel({ id }: Pick<ResourceTask, "id">): Promise<void> {
+    const active = this.running.get(id);
+    if (active && this.tasks.get(id)) {
+      this.controllers.get(id)?.abort();
+      await Promise.allSettled([active]);
+    }
     return this.run(id, async () => {
       const { owner } = await this.context();
       const task = this.tasks.get(id);
@@ -379,6 +446,8 @@ export class ResourceTransferClient {
       let completed = 0,
         failed = 0;
       for (const task of this.tasks.list()) {
+        if (task.owner === owner && !this.running.has(task.id) && task.direction === "download")
+          await this.removeOwned(task, true);
         if (
           task.owner !== owner ||
           this.running.has(task.id) ||
