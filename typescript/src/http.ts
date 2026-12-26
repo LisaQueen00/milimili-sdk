@@ -36,6 +36,30 @@ export class SignedHttpTransport {
   get serverUrl(): string {
     return this.options.serverUrl;
   }
+  async socketAuth(
+    protocol: 3 | 4,
+  ): Promise<{ token: string; protocol_version: number; proof: string }> {
+    const challenge = await this.challenge();
+    const body = new Uint8Array();
+    const token = this.token;
+    if (!token)
+      throw new MilimiliError("CREDENTIALS_NOT_FOUND", "An authenticated token is required");
+    const tokenHash = sha256(new TextEncoder().encode(token));
+    const message = [
+      "milimili-client-v1",
+      challenge,
+      tokenHash,
+      "SOCKET",
+      String(protocol),
+      "",
+      sha256(body),
+    ].join("\n");
+    return {
+      token,
+      protocol_version: protocol,
+      proof: `${challenge}.${this.key.sign(new TextEncoder().encode(message))}`,
+    };
+  }
   async publicJson<T>(
     method: string,
     path: string,

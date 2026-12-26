@@ -13,3 +13,8 @@ export { ConversationClient } from "./domains.js";
 export { loadCapabilities } from "./capabilities.js";
 export type { DeviceIdentity } from "./identity.js";
 export type { ServerCapabilities } from "./capabilities.js";
+export { encodeContent, encodeEnvelope, decodeEnvelope } from "./protocol.js";
+export { MemoryStore, SQLiteStore } from "./storage.js";
+export type { MessageStore, LocalMessage } from "./storage.js";
+export { RealtimeConnection } from "./realtime.js";
+export { MessagingClient } from "./messaging.js";

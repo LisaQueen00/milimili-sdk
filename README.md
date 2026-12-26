@@ -12,7 +12,7 @@ milimili-sdk 是一个多语言 SDK Monorepo，面向需要接入 milimili 协�
 
 SDK 不承担 OpenClaw 特有业务，也不实现界面渲染、未读数或产品草稿逻辑。
 
-当前状态是 SDK.2。客户端身份密钥、Memory CredentialStore、macOS Keychain 适配器、登录与 Session 恢复、签名 HTTP、Protocol 4 能力发现、联系人和基础会话操作已经实现。SQLite Store、Socket.IO 通信、消息 Envelope、可靠投递和资源传输尚未实现。
+当前状态是 SDK.3。客户端身份密钥、登录与 Session 恢复、签名 HTTP、Protocol 4 能力发现、联系人和会话操作、Content/Envelope 2/3/4、AES-256-GCM、Socket.IO 连接、Memory/SQLite Store 以及基础文本消息收发已经实现。完整重试调度、应用层消费、资源传输、A2UI 和 Protocol 3 真实互操作尚未实现。
 
 ## Repository Structure
 
@@ -29,9 +29,31 @@ pnpm test
 pnpm build
 ```
 
-当前包导出配置校验、错误模型、日志工具、设备密钥、CredentialStore、认证客户端、签名 HTTP、服务端能力和基础联系人/会话接口。
+Node.js 24 verification should use a container-only project copy so Linux dependencies and `dist/` never replace the macOS working tree:
+
+```bash
+docker run --rm -v "$PWD":/source -w /source node:24 bash -lc \
+  'rm -rf /tmp/sdk24 && cp -R /source /tmp/sdk24 && \
+   rm -rf /tmp/sdk24/node_modules /tmp/sdk24/typescript/node_modules /tmp/sdk24/typescript/dist && \
+   cd /tmp/sdk24 && corepack enable && pnpm install --frozen-lockfile && \
+   pnpm check && pnpm lint && pnpm format && pnpm test && pnpm build'
+```
+
+当前包导出配置校验、错误模型、日志工具、设备密钥、CredentialStore、认证客户端、签名 HTTP、服务端能力、联系人/会话接口、消息协议、实时连接和基础消息 API。
 
 macOS Keychain 适配器已实现安全边界，但尚未通过实际 Keychain 生命周期验证。Memory CredentialStore 只支持当前进程，不提供跨进程恢复。使用同一 CredentialStore 创建新 Client 可以恢复已保存的 Session，不能据此推断跨进程持久化能力。
+
+### Messaging Example
+
+```ts
+const alice = await MilimiliClient.create(config, aliceCredentials, new SQLiteStore("alice.sqlite"));
+await alice.auth.login({ username, password });
+const capabilities = await alice.capabilities();
+await alice.realtime.connect(capabilities.socketProtocol);
+const result = await alice.messages.sendText(conversationId, "hello");
+```
+
+接收端应在 `conversation:event` 事件中完成 Envelope 解密和本地事务保存后，再发送 `message:ack`。SDK.3 不承诺应用层 Exactly-once 执行。
 
 ## Documentation
 
