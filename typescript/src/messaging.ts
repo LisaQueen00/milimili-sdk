@@ -1,7 +1,7 @@
 import { encodeEnvelope, decodeEnvelope, type Content, type Envelope } from "./protocol.js";
 import type { ServerCapabilities } from "./capabilities.js";
 import type { RealtimeConnection } from "./realtime.js";
-import type { MessageStore, LocalMessage } from "./storage.js";
+import type { MessageStore, LocalMessage, OutgoingMessage } from "./storage.js";
 import { newMessageId } from "./storage.js";
 export interface SendResult {
   ok: boolean;
@@ -10,12 +10,21 @@ export interface SendResult {
   sequence?: number;
   error?: string;
 }
+export interface DeliveryReceipt {
+  message_id: string;
+  conversation_id: string;
+  recipient_id: string;
+  delivered_at: string;
+}
 export class MessagingClient {
+  private readonly consuming = new Set<string>();
   constructor(
     private readonly realtime: RealtimeConnection,
     private readonly store: MessageStore,
     private readonly capabilities: () => Promise<ServerCapabilities>,
     private readonly userId: () => string,
+    private retryTimer: ReturnType<typeof setTimeout> | undefined = undefined,
+    private retryStopped = false,
   ) {}
   async sendText(conversationId: string, text: string): Promise<SendResult> {
     const caps = await this.capabilities();
@@ -45,12 +54,87 @@ export class MessagingClient {
       envelope,
       status: "outgoing",
     };
-    this.store.saveOutgoing(local);
-    return this.realtime.emit<SendResult>("conversation:send", {
-      client_message_id: clientMessageId,
-      conversation_id: conversationId,
-      envelope,
+    this.store.saveOutgoingState({ message: local, status: "pending", attempts: 0 });
+    return this.dispatch({ message: local, status: "pending", attempts: 0 });
+  }
+  private async dispatch(record: OutgoingMessage): Promise<SendResult> {
+    this.store.updateOutgoingState(record.message.clientMessageId, {
+      status: "sending",
+      attempts: record.attempts + 1,
     });
+    try {
+      const result = await this.realtime.emit<SendResult>("conversation:send", {
+        client_message_id: record.message.clientMessageId,
+        conversation_id: record.message.conversationId,
+        envelope: record.message.envelope,
+      });
+      if (result.ok)
+        this.store.updateOutgoingState(record.message.clientMessageId, {
+          status: "accepted",
+          attempts: record.attempts + 1,
+          ...(result.message_id ? { serverMessageId: result.message_id } : {}),
+          ...(result.sequence !== undefined ? { sequence: result.sequence } : {}),
+        });
+      else if (result.error === "pending")
+        this.store.updateOutgoingState(record.message.clientMessageId, {
+          status: "uncertain",
+          attempts: record.attempts + 1,
+          ...(result.error ? { lastError: result.error } : {}),
+        });
+      else
+        this.store.updateOutgoingState(record.message.clientMessageId, {
+          status: "failed",
+          attempts: record.attempts + 1,
+          ...(result.error ? { lastError: result.error } : {}),
+        });
+      return result;
+    } catch (error) {
+      this.store.updateOutgoingState(record.message.clientMessageId, {
+        status: "uncertain",
+        attempts: record.attempts + 1,
+        lastError: error instanceof Error ? error.message : "network failure",
+      });
+      throw error;
+    }
+  }
+  async retryPending(): Promise<SendResult[]> {
+    const results: SendResult[] = [];
+    for (const record of this.store.pendingOutgoing()) results.push(await this.dispatch(record));
+    return results;
+  }
+  startRetryScheduler(options: { intervalMs?: number; maxAttempts?: number } = {}): void {
+    this.retryStopped = false;
+    const interval = options.intervalMs ?? 5000;
+    const max = options.maxAttempts ?? 5;
+    const run = async () => {
+      if (this.retryStopped) return;
+      for (const record of this.store.pendingOutgoing()) {
+        if (record.attempts >= max) continue;
+        try {
+          await this.dispatch(record);
+        } catch {
+          /* state is persisted as uncertain */
+        }
+      }
+      if (!this.retryStopped)
+        this.retryTimer = setTimeout(() => {
+          void run();
+        }, interval);
+    };
+    this.retryTimer = setTimeout(() => {
+      void run();
+    }, interval);
+  }
+  stopRetryScheduler(): void {
+    this.retryStopped = true;
+    if (this.retryTimer) clearTimeout(this.retryTimer);
+    this.retryTimer = undefined;
+  }
+  async receipts(
+    transport: { request<T>(method: string, path: string, body?: unknown): Promise<{ data: T }> },
+    ids: string[],
+  ): Promise<DeliveryReceipt[]> {
+    return (await transport.request<DeliveryReceipt[]>("POST", "/messages/receipts", ids)).data;
   }
   handleEvent(event: Record<string, unknown>, key: string): boolean {
     const route = {
@@ -77,7 +161,33 @@ export class MessagingClient {
     };
     return this.store.saveIncoming(message);
   }
+  async acceptEvent(event: Record<string, unknown>, key: string): Promise<boolean> {
+    const saved = this.handleEvent(event, key);
+    await this.realtime.emit("message:ack", { message_id: String(event.id), outcome: "saved" });
+    return saved;
+  }
   list(conversationId: string): LocalMessage[] {
     return this.store.list(conversationId);
+  }
+  pending(): OutgoingMessage[] {
+    return this.store.pendingOutgoing();
+  }
+  unconsumed(): LocalMessage[] {
+    return this.store.unconsumed();
+  }
+  async consume(id: string, handler: (message: LocalMessage) => Promise<void>): Promise<void> {
+    if (this.consuming.has(id)) return;
+    const message = this.store.unconsumed().find((item) => item.id === id);
+    if (!message) return;
+    this.consuming.add(id);
+    try {
+      await handler(message);
+      this.store.markConsumed(id);
+    } finally {
+      this.consuming.delete(id);
+    }
+  }
+  close(): void {
+    this.stopRetryScheduler();
   }
 }

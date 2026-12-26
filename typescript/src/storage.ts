@@ -10,14 +10,33 @@ export interface LocalMessage {
   envelope: Envelope;
   status: string;
 }
+export type OutgoingStatus = "pending" | "sending" | "uncertain" | "accepted" | "failed";
+export interface OutgoingMessage {
+  message: LocalMessage;
+  status: OutgoingStatus;
+  serverMessageId?: string;
+  sequence?: number;
+  attempts: number;
+  lastError?: string;
+}
 export interface MessageStore {
   saveOutgoing(message: LocalMessage): void;
   saveIncoming(message: LocalMessage): boolean;
   list(conversationId: string): LocalMessage[];
+  saveOutgoingState(record: OutgoingMessage): void;
+  updateOutgoingState(
+    clientMessageId: string,
+    state: Partial<Omit<OutgoingMessage, "message">>,
+  ): void;
+  pendingOutgoing(): OutgoingMessage[];
+  unconsumed(): LocalMessage[];
+  markConsumed(id: string): void;
   close(): void;
 }
 export class MemoryStore implements MessageStore {
   private readonly rows = new Map<string, LocalMessage>();
+  private readonly outgoing = new Map<string, OutgoingMessage>();
+  private readonly consumed = new Set<string>();
   saveOutgoing(message: LocalMessage): void {
     this.rows.set(message.id, message);
   }
@@ -29,8 +48,34 @@ export class MemoryStore implements MessageStore {
   list(conversationId: string): LocalMessage[] {
     return [...this.rows.values()].filter((m) => m.conversationId === conversationId);
   }
+  saveOutgoingState(record: OutgoingMessage): void {
+    this.outgoing.set(record.message.clientMessageId, record);
+    this.saveOutgoing(record.message);
+  }
+  updateOutgoingState(
+    clientMessageId: string,
+    state: Partial<Omit<OutgoingMessage, "message">>,
+  ): void {
+    const current = this.outgoing.get(clientMessageId);
+    if (current) this.outgoing.set(clientMessageId, { ...current, ...state });
+  }
+  pendingOutgoing(): OutgoingMessage[] {
+    return [...this.outgoing.values()].filter(
+      (r) => r.status === "pending" || r.status === "uncertain" || r.status === "sending",
+    );
+  }
+  unconsumed(): LocalMessage[] {
+    return [...this.rows.values()].filter(
+      (m) => m.status === "received" && !this.consumed.has(m.id),
+    );
+  }
+  markConsumed(id: string): void {
+    this.consumed.add(id);
+  }
   close(): void {
     this.rows.clear();
+    this.outgoing.clear();
+    this.consumed.clear();
   }
 }
 export class SQLiteStore implements MessageStore {
@@ -38,7 +83,7 @@ export class SQLiteStore implements MessageStore {
   constructor(path: string) {
     this.db = new DatabaseSync(path);
     this.db.exec(
-      "PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS schema_version(version INTEGER NOT NULL); INSERT INTO schema_version SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM schema_version); CREATE TABLE IF NOT EXISTS messages(id TEXT PRIMARY KEY, client_message_id TEXT NOT NULL, conversation_id TEXT NOT NULL, sender_id TEXT NOT NULL, content TEXT NOT NULL, envelope TEXT NOT NULL, status TEXT NOT NULL, UNIQUE(conversation_id, client_message_id));",
+      "PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS schema_version(version INTEGER NOT NULL); INSERT INTO schema_version SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM schema_version); CREATE TABLE IF NOT EXISTS messages(id TEXT PRIMARY KEY, client_message_id TEXT NOT NULL, conversation_id TEXT NOT NULL, sender_id TEXT NOT NULL, content TEXT NOT NULL, envelope TEXT NOT NULL, status TEXT NOT NULL, UNIQUE(conversation_id, client_message_id)); CREATE TABLE IF NOT EXISTS outgoing(client_message_id TEXT PRIMARY KEY, message TEXT NOT NULL, status TEXT NOT NULL, server_message_id TEXT, sequence INTEGER, attempts INTEGER NOT NULL, last_error TEXT); CREATE TABLE IF NOT EXISTS consumption(message_id TEXT PRIMARY KEY, consumed_at TEXT NOT NULL); UPDATE schema_version SET version=2 WHERE version < 2;",
     );
   }
   saveOutgoing(message: LocalMessage): void {
@@ -97,6 +142,75 @@ export class SQLiteStore implements MessageStore {
       envelope: JSON.parse(row.envelope!) as Envelope,
       status: row.status!,
     }));
+  }
+  saveOutgoingState(record: OutgoingMessage): void {
+    this.saveOutgoing(record.message);
+    this.db
+      .prepare("INSERT OR REPLACE INTO outgoing VALUES (?, ?, ?, ?, ?, ?, ?)")
+      .run(
+        record.message.clientMessageId,
+        JSON.stringify(record.message),
+        record.status,
+        record.serverMessageId ?? null,
+        record.sequence ?? null,
+        record.attempts,
+        record.lastError ?? null,
+      );
+  }
+  updateOutgoingState(
+    clientMessageId: string,
+    state: Partial<Omit<OutgoingMessage, "message">>,
+  ): void {
+    const current = this.db
+      .prepare("SELECT * FROM outgoing WHERE client_message_id=?")
+      .get(clientMessageId) as Record<string, unknown> | undefined;
+    if (!current) return;
+    this.db
+      .prepare(
+        "UPDATE outgoing SET status=?, server_message_id=?, sequence=?, attempts=?, last_error=? WHERE client_message_id=?",
+      )
+      .run(
+        String(state.status ?? current.status),
+        (state.serverMessageId ?? current.server_message_id ?? null) as string | null,
+        (state.sequence ?? current.sequence ?? null) as number | null,
+        Number(state.attempts ?? current.attempts),
+        (state.lastError ?? current.last_error ?? null) as string | null,
+        clientMessageId,
+      );
+  }
+  pendingOutgoing(): OutgoingMessage[] {
+    return (
+      this.db
+        .prepare("SELECT * FROM outgoing WHERE status IN ('pending','sending','uncertain')")
+        .all() as Array<Record<string, unknown>>
+    ).map((r) => ({
+      message: JSON.parse(String(r.message)) as LocalMessage,
+      status: String(r.status) as OutgoingStatus,
+      ...(r.server_message_id ? { serverMessageId: String(r.server_message_id) } : {}),
+      ...(r.sequence !== null ? { sequence: Number(r.sequence) } : {}),
+      attempts: Number(r.attempts),
+      ...(r.last_error ? { lastError: String(r.last_error) } : {}),
+    }));
+  }
+  unconsumed(): LocalMessage[] {
+    return (
+      this.db
+        .prepare(
+          "SELECT m.* FROM messages m LEFT JOIN consumption c ON c.message_id=m.id WHERE m.status='received' AND c.message_id IS NULL",
+        )
+        .all() as Array<Record<string, string>>
+    ).map((row) => ({
+      id: row.id!,
+      clientMessageId: row.client_message_id!,
+      conversationId: row.conversation_id!,
+      senderId: row.sender_id!,
+      content: JSON.parse(row.content!) as Content,
+      envelope: JSON.parse(row.envelope!) as Envelope,
+      status: row.status!,
+    }));
+  }
+  markConsumed(id: string): void {
+    this.db.prepare("INSERT OR IGNORE INTO consumption VALUES (?, datetime('now'))").run(id);
   }
   close(): void {
     this.db.close();
