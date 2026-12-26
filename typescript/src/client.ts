@@ -7,14 +7,21 @@ import { DeviceKey } from "./identity.js";
 import { SignedHttpTransport } from "./http.js";
 import { ConversationClient } from "./domains.js";
 import { loadCapabilities, type ServerCapabilities } from "./capabilities.js";
+import { RealtimeConnection } from "./realtime.js";
+import { MemoryStore, type MessageStore } from "./storage.js";
+import { MessagingClient } from "./messaging.js";
 export class MilimiliClient {
   readonly auth: AuthClient;
   readonly conversations: ConversationClient;
   readonly transport: SignedHttpTransport;
+  readonly realtime: RealtimeConnection;
+  readonly messages: MessagingClient;
+  private cachedCapabilities?: ServerCapabilities;
   private constructor(
     readonly config: ClientConfig,
     readonly credentials: CredentialStore,
     readonly key: DeviceKey,
+    readonly store: MessageStore,
   ) {
     this.transport = new SignedHttpTransport(
       { serverUrl: config.serverUrl, ...(config.userAgent ? { userAgent: config.userAgent } : {}) },
@@ -22,22 +29,33 @@ export class MilimiliClient {
     );
     this.auth = new AuthClient(this.transport, credentials, config.installationId, key);
     this.conversations = new ConversationClient(this.transport);
+    this.realtime = new RealtimeConnection(this.transport);
+    this.messages = new MessagingClient(
+      this.realtime,
+      store,
+      () => this.capabilities(),
+      () => this.cachedCapabilities?.userId ?? "",
+    );
   }
   static async create(
     input: unknown,
     credentials: CredentialStore = new MemoryCredentialStore(),
+    store: MessageStore = new MemoryStore(),
   ): Promise<MilimiliClient> {
     const config = validateClientConfig(input);
     const stored = await credentials.get("device_private_key");
     const key = stored ? DeviceKey.fromPkcs8(stored) : DeviceKey.generate();
     if (!stored) await credentials.set("device_private_key", key.exportPkcs8());
     if (!config.installationId) await credentials.set("installation_id", randomUUID());
-    return new MilimiliClient(config, credentials, key);
+    return new MilimiliClient(config, credentials, key, store);
   }
   async capabilities(): Promise<ServerCapabilities> {
-    return loadCapabilities(this.transport);
+    this.cachedCapabilities = await loadCapabilities(this.transport);
+    return this.cachedCapabilities;
   }
   async close(): Promise<void> {
+    await this.realtime.close();
+    this.store.close();
     await this.credentials.close();
   }
 }

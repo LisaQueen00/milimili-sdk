@@ -5,6 +5,7 @@ export interface ServerCapabilities {
   keyId: string;
   socketProtocol: 3 | 4;
   resourceLimits?: Record<string, number>;
+  key: string;
 }
 export async function loadCapabilities(
   transport: SignedHttpTransport,
@@ -21,6 +22,7 @@ export async function loadCapabilities(
     userId: data.user_id,
     keyId: data.key_id,
     socketProtocol: data.socket_protocol,
+    key: data.key,
     ...(data.resource_limits
       ? { resourceLimits: data.resource_limits as Record<string, number> }
       : {}),

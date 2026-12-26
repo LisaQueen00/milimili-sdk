@@ -95,7 +95,7 @@ Memory Store 可以在当前进程内记录消费结果，但不能提供跨进�
 
 ## Persistence and Recovery
 
-SQLite Store 的核心数据包括账户和会话、会话成员、消息、待发消息、已处理消息、投递与回执、应用消费记录、A2UI revision、资源引用和传输任务。迁移使用显式版本表和事务。
+当前 SDK.3 SQLite Store 初始化版本为 1，使用 `schema_version` 表作为迁移边界。当前基础表是 `messages`，后续表扩展必须通过显式版本迁移和事务完成。SQLite Store 的目标数据还包括账户和会话、会话成员、待发消息、已处理消息、投递与回执、应用消费记录、A2UI revision、资源引用和传输任务。
 
 接收消息、去重结果、资源引用、未读变化和消费状态必须在明确的 SQLite 事务边界内提交。发送记录必须先持久化，再发送 Socket 事件。网络失败、`pending` 或 ACK 丢失时保留原 Envelope 和幂等 ID。
 
@@ -148,6 +148,6 @@ TypeScript 编译器直接负责 JavaScript 和声明文件输出。当前没有
 
 ## Verification and Unimplemented Areas
 
-SDK.2 已实现客户端身份密钥、签名 HTTP、登录、Session 恢复、Protocol 4 能力发现以及基础联系人和会话 HTTP 接口。macOS Keychain 适配器已实现接口和错误边界，但尚未通过实际 Keychain 写入、读取、删除和进程重启生命周期验证。Memory Store 只支持当前进程。使用同一 CredentialStore 创建新 Client 的恢复测试不等于跨进程持久化恢复。
+SDK.3 已实现客户端身份密钥、签名 HTTP、登录、Session 恢复、Protocol 4 能力发现、基础联系人和会话 HTTP 接口、Content/Envelope 2/3/4、AES-256-GCM、Socket.IO 连接以及 Memory/SQLite Store。macOS Keychain 适配器已实现接口和错误边界，但尚未通过实际 Keychain 写入、读取、删除和进程重启生命周期验证。Memory Store 只支持当前进程。使用同一 CredentialStore 创建新 Client 的恢复测试不等于跨进程持久化恢复。
 
 Protocol 3 真实服务端互操作、Keychain 生命周期、无人值守凭据存储、SQLite 集成、进程重启恢复、资源恢复和剩余协议边界测试仍属于后续阶段验收事项。本文件不表示 SDK 已经具备 Socket.IO、消息 Envelope、可靠消费或 Protocol 3/4 完整互操作能力。
